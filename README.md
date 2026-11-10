@@ -7,10 +7,10 @@
 | 项目 | 参数 |
 |---|---|
 | MCU | STM32F407ZGT6，HSE 8 MHz → PLL 超频，192 / 216 / 240 MHz 三档可切换（默认 240 MHz） |
-| 内存 | 1 MB Flash，192 KB 内部 SRAM，1 MB 外部 SRAM（0x68000000），8 MB SPI NOR（W25Q64） |
+| 内存 | 1 MB Flash，192 KB 内部 SRAM，1 MB 外部 SRAM（0x68000000） |
 | 显示 | ST7789，320×240，RGB565，SPI + DMA |
 | 音频 | I2S3 + DMA → 外部 DAC |
-| 存储 | SD 卡（SDIO 4-bit + DMA，FatFs）、AT24C02 EEPROM |
+| 存储 | SD 卡（SDIO 4-bit + DMA，FatFs）、AT24C02 EEPROM ，8 MB SPI NOR（W25Q64）|
 | 软件栈 | FreeRTOS v10.3.1（CMSIS-RTOS V2，静态分配）、LVGL 8.2.0、FatFs R0.12c、LibJPEG、Helix MP3 |
 | 工具链 | Keil MDK-ARM V5.32（ARMCLANG / AC6） |
 
