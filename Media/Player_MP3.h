@@ -5,6 +5,10 @@
 
 typedef struct Player_MP3_Stats
 {
+  u32 read_count;
+  u32 read_max_ticks;
+  u32 read_max_offset;
+  u32 decode_max_ticks;
   u32 sync_miss_count;
   u32 decode_error_count;
   u32 main_data_underflow_count;

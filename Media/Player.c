@@ -27,7 +27,8 @@ typedef StaticTask_t osStaticThreadDef_t;
 #define EVENT_PAUSE_PLAYER    (1U << 4)
 #define EVENT_RESUME_PLAYER   (1U << 5)
 #define EVENT_DMA_EMPTY       (EVENT_HALF_DMA | EVENT_OVER_DMA)
-#define EVENT_PLAYER_WAIT     (EVENT_DMA_EMPTY | EVENT_STOP_PLAYER | EVENT_PAUSE_PLAYER | EVENT_SEEK_PLAYER)
+#define EVENT_FEED_UPDATE     (1U << 6)
+#define EVENT_PLAYER_WAIT     (EVENT_FEED_UPDATE | EVENT_STOP_PLAYER | EVENT_PAUSE_PLAYER | EVENT_SEEK_PLAYER)
 #define EVENT_PAUSE_WAIT      (EVENT_RESUME_PLAYER | EVENT_STOP_PLAYER | EVENT_SEEK_PLAYER)
 #define PLAYER_PATH_SIZE      256U
 #define PLAYER_TASK_STACK_SIZE (3072U * sizeof(u32))
@@ -64,14 +65,51 @@ static osThreadAttr_t s_player_task_attr =
   .priority = (osPriority_t)osPriorityHigh2,
 };
 
+#define PLAYER_QUEUE_DEPTH 8U
+
+typedef struct Player_Frame
+{
+  u32 bytes;
+  u32 position;
+  u8 last;
+} Player_Frame_t;
+
+/* Single writer per cursor. Only reset with DMA stopped and feeder blocked. */
+typedef struct Player_Feed
+{
+  Player_Frame_t frames[PLAYER_QUEUE_DEPTH];
+  u8 *data;
+  volatile u32 head;
+  volatile u32 tail;
+  volatile u32 sequence;
+  u32 serviced;
+  volatile int result;
+  volatile u8 eof;
+  u8 drain;
+} Player_Feed_t;
+
+static Player_Feed_t s_feed;
+static volatile u32 s_feed_empty;
+static volatile u32 s_feed_missed;
+static volatile u32 s_feed_skipped;
+static volatile u32 s_feed_low;
+static osThreadId_t s_feed_task;
+static osStaticThreadDef_t s_feed_cb;
+static osThreadAttr_t s_feed_attr =
+{
+  .name = "MusicFeed",
+  .cb_mem = &s_feed_cb,
+  .cb_size = sizeof(s_feed_cb),
+  .stack_size = 2048U,
+  .priority = osPriorityHigh3,
+};
+
 static void WaveDataTransmitTask(void *argument);
-static void audio_feeder(void);
-static void player_update_position(void);
 static u32 player_position_from_permille(u16 position);
 static void player_set_position_from_permille(u16 position);
 static void player_complete_seek(u32 request_id);
-static int player_prime_audio(u8 *drain_events);
-static int player_seek_and_prime(u8 keep_paused, u8 *drain_events);
+static int player_prime_audio(void);
+static int player_seek_and_prime(u8 keep_paused);
 
 static void player_update_max(volatile u32 *target, u32 value)
 {
@@ -87,11 +125,15 @@ static void player_reset_audio_stats(void)
   s_player_codec_read_max_ticks = 0U;
   s_player_write_max_ticks = 0U;
   s_player_dma_both_event_count = 0U;
+  s_feed_empty = 0U;
+  s_feed_missed = 0U;
+  s_feed_skipped = 0U;
+  s_feed_low = PLAYER_QUEUE_DEPTH;
   audio_card_reset_stats();
   Player_MP3_ResetStats();
 }
 
-static void player_update_position(void)
+static u32 player_codec_position(void)
 {
   u32 position = 0U;
 
@@ -105,8 +147,7 @@ static void player_update_position(void)
     position = s_player_info.duration_seconds;
   }
 
-  s_player_position_seconds = position;
-  __DMB();
+  return position;
 }
 
 static u32 player_position_from_permille(u16 position)
@@ -257,122 +298,196 @@ static int player_open_codec(const TCHAR *path, Player_Info_t *info)
   return PLAYER_CODEC_UNSUPPORTED;
 }
 
-static int player_fill_dma_buffer(u8 dma_index)
+/* All file I/O and decoding stay in WaveDataTransmitTask. */
+static int player_prefetch(void)
 {
-  const u8 *pcm = NULL;
-  u32 pcm_bytes = 0U;
-  u32 start_tick;
-  u32 elapsed_ticks;
-  int codec_result;
-  int write_result;
-
-  if(s_player_codec.read_pcm == NULL)
+  while(!s_feed.eof && s_feed.head - s_feed.tail < PLAYER_QUEUE_DEPTH)
   {
-    return -1;
-  }
+    u32 slot = s_feed.head % PLAYER_QUEUE_DEPTH;
+    Player_Frame_t *frame = &s_feed.frames[slot];
+    const u8 *pcm = NULL;
+    u32 bytes = 0U;
+    u32 start;
+    int result;
 
-  start_tick = osKernelGetTickCount();
-  codec_result = s_player_codec.read_pcm(s_player_codec.context, &pcm, &pcm_bytes);
-  elapsed_ticks = osKernelGetTickCount() - start_tick;
-  s_player_codec_read_count++;
-  player_update_max(&s_player_codec_read_max_ticks, elapsed_ticks);
-  if(codec_result < PLAYER_CODEC_READ_OK)
-  {
-    PLAYER_AUDIO_LOG("TASK_ERROR:CODEC_READ:%d\r\n", codec_result);
-    return -1;
-  }
-
-  start_tick = osKernelGetTickCount();
-  if(pcm_bytes == 0U)
-  {
-    write_result = audio_card_write_silence(dma_index);
-  }
-  else
-  {
-    write_result = audio_card_write_to_buffer(dma_index, (void *)pcm, (int)pcm_bytes);
-  }
-  elapsed_ticks = osKernelGetTickCount() - start_tick;
-  player_update_max(&s_player_write_max_ticks, elapsed_ticks);
-  if(write_result != 0)
-  {
-    return -1;
-  }
-
-  player_update_position();
-  return (codec_result == PLAYER_CODEC_READ_EOF) ? 1 : 0;
-}
-
-static int player_prime_audio(u8 *drain_events)
-{
-  int fill_result;
-
-  if(drain_events == NULL)
-  {
-    return -1;
-  }
-
-  *drain_events = 0U;
-  fill_result = player_fill_dma_buffer(0U);
-  if(fill_result < 0)
-  {
-    return -1;
-  }
-
-  if(fill_result == 0)
-  {
-    fill_result = player_fill_dma_buffer(1U);
-    if(fill_result < 0)
+    if(s_player_state == PLAYER_STATE_PLAYING &&
+       (osThreadFlagsGet() & (EVENT_STOP_PLAYER | EVENT_SEEK_PLAYER | EVENT_PAUSE_PLAYER)) != 0U)
     {
+      break;
+    }
+    __DMB();
+    start = osKernelGetTickCount();
+    result = s_player_codec.read_pcm(s_player_codec.context, &pcm, &bytes);
+    s_player_codec_read_count++;
+    player_update_max(&s_player_codec_read_max_ticks, osKernelGetTickCount() - start);
+    if(result < 0 || bytes > s_player_codec.package_size || (bytes && !pcm))
+    {
+      PLAYER_AUDIO_LOG("TASK_ERROR:CODEC_READ:%d\r\n", result);
       return -1;
     }
+    if(bytes != 0U)
+    {
+      memcpy(s_feed.data + slot * s_player_codec.package_size, pcm, bytes);
+    }
+    frame->bytes = bytes;
+    frame->position = player_codec_position();
+    frame->last = (result == PLAYER_CODEC_READ_EOF);
+    s_feed.eof = frame->last;
+    __DMB();
+    s_feed.head++;
   }
-  else if(audio_card_write_silence(1U) != 0)
-  {
-    return -1;
-  }
-
-  if(fill_result > 0)
-  {
-    *drain_events = 2U;
-  }
-
   return 0;
 }
 
-static int player_service_dma_buffer(u8 dma_index, u8 *drain_events)
+/* Called by the owner during priming, then exclusively by MusicFeed. */
+static int player_output_frame(u8 index, u8 running)
 {
-  int fill_result;
+  u32 available = s_feed.head - s_feed.tail;
+  u32 slot = s_feed.tail % PLAYER_QUEUE_DEPTH;
+  Player_Frame_t *frame = &s_feed.frames[slot];
+  u8 *pcm = s_feed.data + slot * s_player_codec.package_size;
+  u32 start;
+  int result;
+  int size;
 
-  if(*drain_events > 0U)
-  {
-    if(audio_card_write_silence(dma_index) != 0)
-    {
-      return -1;
-    }
-
-    (*drain_events)--;
-    return (*drain_events == 0U) ? 1 : 0;
-  }
-
-  fill_result = player_fill_dma_buffer(dma_index);
-  if(fill_result < 0)
+  __DMB();
+  size = available ? (int)frame->bytes : 0;
+  start = osKernelGetTickCount();
+  result = running ? audio_card_try_refill(index, pcm, size) :
+                     audio_card_write_to_buffer(index, pcm, size);
+  player_update_max(&s_player_write_max_ticks, osKernelGetTickCount() - start);
+  if(result < 0)
   {
     return -1;
   }
-  if(fill_result > 0)
+  if(result > 0)
   {
-    *drain_events = 2U;
+    s_feed_skipped++;
+    return 0;
   }
-
+  if(s_feed.drain != 0U)
+  {
+    return (--s_feed.drain == 0U) ? 1 : 0;
+  }
+  if(available == 0U)
+  {
+    s_feed_empty++;
+    return 0;
+  }
+  if(!s_player_seek_pending)
+  {
+    s_player_position_seconds = frame->position;
+  }
+  if(frame->last)
+  {
+    s_feed.drain = 2U;
+  }
+  else if(running && !s_feed.eof && available - 1U < s_feed_low)
+  {
+    s_feed_low = available - 1U;
+  }
+  __DMB();
+  s_feed.tail++;
   return 0;
 }
 
-static int player_seek_and_prime(u8 keep_paused, u8 *drain_events)
+static int player_prime_audio(void)
+{
+  s_feed.head = 0U;
+  s_feed.tail = 0U;
+  s_feed.eof = 0U;
+  s_feed.drain = 0U;
+  s_feed.sequence = 0U;
+  s_feed.serviced = 0U;
+  s_feed.result = 0;
+  if(player_prefetch() < 0 || player_output_frame(0U, 0U) < 0 ||
+     player_output_frame(1U, 0U) < 0)
+  {
+    return -1;
+  }
+  return player_prefetch();
+}
+
+static void audio_feeder(u8 index, u32 sequence)
+{
+  s_feed.sequence = sequence;
+  (void)osThreadFlagsSet(s_feed_task, index == 0U ? EVENT_HALF_DMA : EVENT_OVER_DMA);
+}
+
+static void player_feed_task(void *argument)
+{
+  (void)argument;
+  for(;;)
+  {
+    u32 flags = osThreadFlagsWait(EVENT_DMA_EMPTY, osFlagsWaitAny, osWaitForever);
+    u32 sequence = s_feed.sequence;
+    u8 index = audio_card_get_idle_buffer_index();
+
+    if(sequence == s_feed.serviced || s_feed.result != 0)
+    {
+      continue;
+    }
+    if((flags & EVENT_DMA_EMPTY) == EVENT_DMA_EMPTY)
+    {
+      s_player_dma_both_event_count++;
+    }
+    s_feed_missed += sequence - s_feed.serviced - 1U;
+    s_feed.serviced = sequence;
+    /* If another IRQ changed the index, the new notification is pending. */
+    if(sequence != s_feed.sequence)
+    {
+      s_feed_skipped++;
+      continue;
+    }
+    s_feed.result = player_output_frame(index, 1U);
+    (void)osThreadFlagsSet(s_player_task_handle, EVENT_FEED_UPDATE);
+  }
+}
+
+static void player_free_feed(void)
+{
+  audio_card_register_tx_index(NULL);
+  if(s_feed_task != NULL)
+  {
+    /* Higher priority, no blocking operations except its flag wait. */
+    (void)osThreadTerminate(s_feed_task);
+    s_feed_task = NULL;
+  }
+  if(s_feed_attr.stack_mem != NULL)
+  {
+    sys_thread_stack_free(s_feed_attr.stack_mem);
+    s_feed_attr.stack_mem = NULL;
+  }
+  if(s_feed.data != NULL)
+  {
+    sys_free(SRAMEX, s_feed.data);
+    s_feed.data = NULL;
+  }
+}
+
+static int player_create_feed(void)
+{
+  s_feed.data = sys_malloc(SRAMEX, PLAYER_QUEUE_DEPTH * s_player_codec.package_size);
+  s_feed_attr.stack_mem = sys_thread_stack_alloc(s_feed_attr.stack_size);
+  if(s_feed.data == NULL || s_feed_attr.stack_mem == NULL)
+  {
+    return -1;
+  }
+  s_feed_task = osThreadNew(player_feed_task, NULL, &s_feed_attr);
+  if(s_feed_task == NULL)
+  {
+    return -1;
+  }
+  audio_card_register_tx_index(audio_feeder);
+  return 0;
+}
+
+static int player_seek_and_prime(u8 keep_paused)
 {
   u16 position;
   u32 request_id;
 
-  if(drain_events == NULL || s_player_codec.seek == NULL ||
+  if(s_player_codec.seek == NULL ||
      s_player_codec.context == NULL || s_player_info.sample_rate == 0U ||
      s_player_codec.package_size == 0U)
   {
@@ -399,9 +514,8 @@ static int player_seek_and_prime(u8 keep_paused, u8 *drain_events)
   }
 
   s_player_state = PLAYER_STATE_STARTING;
-  audio_card_register_tx(NULL);
+  audio_card_register_tx_index(NULL);
   audio_card_close();
-  (void)osThreadFlagsClear(EVENT_DMA_EMPTY);
   if(s_player_codec.seek(s_player_codec.context, position) != PLAYER_CODEC_READ_OK)
   {
     return -1;
@@ -415,8 +529,8 @@ static int player_seek_and_prime(u8 keep_paused, u8 *drain_events)
   {
     return -1;
   }
-  audio_card_register_tx(audio_feeder);
-  if(player_prime_audio(drain_events) != 0)
+  audio_card_register_tx_index(audio_feeder);
+  if(player_prime_audio() != 0)
   {
     return -1;
   }
@@ -448,7 +562,7 @@ static void player_exit(Player_State_t final_state)
   s_player_seek_pending = 0U;
   s_player_seekable = 0U;
   __DMB();
-  audio_card_register_tx(NULL);
+  player_free_feed();
   audio_card_close();
   player_close_codec();
   player_close_file();
@@ -460,21 +574,15 @@ static void player_exit(Player_State_t final_state)
 
   s_player_task_stack_space = osThreadGetStackSpace(tid);
   __DMB();
-  s_player_task_exit_tick = (u32)xTaskGetTickCount();
+  s_player_task_exit_tick = osKernelGetTickCount();
   __DMB();
   osThreadExit();
 }
 
-static void player_pause_wait(u8 *drain_events)
+static void player_pause_wait(void)
 {
   u32 flags;
   u8 restart_on_resume = 0U;
-
-  if(drain_events == NULL)
-  {
-    player_exit(PLAYER_STATE_ERROR);
-    return;
-  }
 
   if(audio_card_pause() != 0)
   {
@@ -499,13 +607,12 @@ static void player_pause_wait(u8 *drain_events)
     }
     if((flags & EVENT_SEEK_PLAYER) != 0U)
     {
-      if(player_seek_and_prime(1U, drain_events) != 0)
+      if(player_seek_and_prime(1U) != 0)
       {
         PLAYER_AUDIO_LOG("TASK_ERROR:PLAYER_SEEK\r\n");
         player_exit(PLAYER_STATE_ERROR);
       }
       restart_on_resume = 1U;
-      continue;
     }
     if((flags & EVENT_RESUME_PLAYER) != 0U)
     {
@@ -543,10 +650,10 @@ void WavePlayTaskStop(osThreadId_t tid)
   s_player_seek_pending = 0U;
   s_player_seekable = 0U;
   __DMB();
-  audio_card_register_tx(NULL);
+  player_free_feed();
   audio_card_close();
   SysUnregisterThread(tid);
-  vTaskDelete((TaskHandle_t)tid);
+  (void)osThreadTerminate(tid);
   player_close_codec();
   player_close_file();
   player_free_stack();
@@ -598,6 +705,7 @@ int PlayerStart(const TCHAR *audio_path)
   }
   s_player_file_opened = 1U;
 
+  player_reset_audio_stats();
   codec_result = player_open_codec(audio_path, &info);
   if(codec_result != PLAYER_CODEC_READ_OK)
   {
@@ -608,7 +716,6 @@ int PlayerStart(const TCHAR *audio_path)
     return OPERATE_FAILED;
   }
 
-  player_reset_audio_stats();
   audio_card_init(audio_card_get_volume());
   if(audio_card_open_prepare((int)info.sample_rate,
                              (int)info.bits_per_sample,
@@ -622,14 +729,14 @@ int PlayerStart(const TCHAR *audio_path)
     return OPERATE_FAILED;
   }
 
-  audio_card_register_tx(audio_feeder);
   if(s_player_task_attr.stack_mem == NULL)
   {
     s_player_task_attr.stack_mem = sys_thread_stack_alloc((u32)s_player_task_attr.stack_size);
   }
-  if(s_player_task_attr.stack_mem == NULL)
+  if(s_player_task_attr.stack_mem == NULL || player_create_feed() != 0)
   {
-    audio_card_register_tx(NULL);
+    player_free_feed();
+    player_free_stack();
     audio_card_close();
     player_close_codec();
     player_close_file();
@@ -646,7 +753,7 @@ int PlayerStart(const TCHAR *audio_path)
                                          0U);
   if(s_player_task_handle == NULL)
   {
-    audio_card_register_tx(NULL);
+    player_free_feed();
     audio_card_close();
     player_close_codec();
     player_close_file();
@@ -675,7 +782,7 @@ void PlayerCleanup(void)
     return;
   }
 
-  now = (u32)xTaskGetTickCount();
+  now = osKernelGetTickCount();
   if((now - s_player_task_exit_tick) < PLAYER_CLEANUP_DELAY_TICKS)
   {
     return;
@@ -849,13 +956,12 @@ static void WaveDataTransmitTask(void *argument)
 {
   u32 flags;
   int fill_result;
-  u8 drain_events = 0U;
 
   (void)argument;
   s_player_task_handle = osThreadGetId();
   __DMB();
 
-  if(player_prime_audio(&drain_events) != 0)
+  if(player_prime_audio() != 0)
   {
     player_exit(PLAYER_STATE_ERROR);
   }
@@ -881,32 +987,22 @@ static void WaveDataTransmitTask(void *argument)
     }
     if((flags & EVENT_SEEK_PLAYER) != 0U)
     {
-      if(player_seek_and_prime(0U, &drain_events) != 0)
+      if(player_seek_and_prime(0U) != 0)
       {
         PLAYER_AUDIO_LOG("TASK_ERROR:PLAYER_SEEK\r\n");
         player_exit(PLAYER_STATE_ERROR);
       }
-      continue;
     }
 
-    if((flags & EVENT_DMA_EMPTY) == EVENT_DMA_EMPTY)
+    fill_result = s_feed.result;
+    if(fill_result == 0 && (flags & EVENT_PAUSE_PLAYER) != 0U)
     {
-      s_player_dma_both_event_count++;
-      fill_result = player_service_dma_buffer(audio_card_get_idle_buffer_index(), &drain_events);
+      player_pause_wait();
     }
-    else if((flags & EVENT_HALF_DMA) != 0U)
+    if(fill_result == 0)
     {
-      fill_result = player_service_dma_buffer(0U, &drain_events);
+      fill_result = player_prefetch();
     }
-    else if((flags & EVENT_OVER_DMA) != 0U)
-    {
-      fill_result = player_service_dma_buffer(1U, &drain_events);
-    }
-    else
-    {
-      fill_result = 0;
-    }
-
     if(fill_result != 0)
     {
       if(fill_result > 0)
@@ -915,30 +1011,6 @@ static void WaveDataTransmitTask(void *argument)
       }
       player_exit((fill_result > 0) ? PLAYER_STATE_IDLE : PLAYER_STATE_ERROR);
     }
-
-    if((flags & EVENT_PAUSE_PLAYER) != 0U)
-    {
-      player_pause_wait(&drain_events);
-    }
-  }
-}
-
-static void audio_feeder(void)
-{
-  u8 dma_index = audio_card_get_idle_buffer_index();
-
-  if(s_player_task_handle == NULL || s_player_task_exit_tick != 0U)
-  {
-    return;
-  }
-
-  if(dma_index == 0U)
-  {
-    osThreadFlagsSet(s_player_task_handle, EVENT_HALF_DMA);
-  }
-  else
-  {
-    osThreadFlagsSet(s_player_task_handle, EVENT_OVER_DMA);
   }
 }
 
@@ -976,6 +1048,14 @@ int player_audio_stats_cmd(int argc, char *argv[])
                     (unsigned long)s_player_codec_read_count,
                     (unsigned long)s_player_codec_read_max_ticks,
                     (unsigned long)s_player_write_max_ticks);
+  shellPrintEndLine(&shell, "  queue low=%lu empty=%lu missed=%lu skipped=%lu\r\n",
+                    (unsigned long)s_feed_low, (unsigned long)s_feed_empty,
+                    (unsigned long)s_feed_missed, (unsigned long)s_feed_skipped);
+  shellPrintEndLine(&shell, "  mp3 reads=%lu read_max_tick=%lu offset=%lu decode_max_tick=%lu\r\n",
+                    (unsigned long)mp3_stats.read_count,
+                    (unsigned long)mp3_stats.read_max_ticks,
+                    (unsigned long)mp3_stats.read_max_offset,
+                    (unsigned long)mp3_stats.decode_max_ticks);
   shellPrintEndLine(&shell, "  udr=%lu dma_err=%lu i2s_err=%lu last_err=0x%08lX last_sr=0x%08lX\r\n",
                     (unsigned long)stats.udr_count,
                     (unsigned long)stats.dma_error_count,

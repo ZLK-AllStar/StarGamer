@@ -51,6 +51,8 @@ int audio_card_get_volume(void);
 int audio_card_register_feeder(void (*feeding_func)(void));
 void audio_card_register_tx(void (*callback)(void));
 void audio_card_register_tx_index(audio_card_tx_index_callback_t callback);
+/* Running DMA only. Returns 1 if the safe write window has passed. */
+int audio_card_try_refill(u8 index, const u8 *pcm, int size);
 int audio_card_write_to_buffer(uint8_t index, void *pkg_buff, int pkg_size);
 int audio_card_write_silence(uint8_t index);
 int audio_card_write(void *pkg_buff, int pkg_size);

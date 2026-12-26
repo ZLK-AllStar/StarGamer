@@ -487,7 +487,28 @@ void audio_card_register_tx_index(audio_card_tx_index_callback_t callback)
 	}
 }
 
-int audio_card_write_to_buffer(uint8_t index, void *pkg_buff, int pkg_size)
+/* Check the hardware cursor, since the IRQ may have been delayed. Reserve
+ * two milliseconds for the copy and software volume conversion. */
+static u8 audio_card_can_refill(u8 index)
+{
+	u32 half = apif.WAV_PLAY_BUFF_SIZE / 2U;
+	u32 guard = (apif.sample * 4U + 999U) / 1000U;
+	u32 remaining;
+
+	if (!audio_card_opened || hi2s3.hdmatx == NULL ||
+	    hi2s3.hdmatx->Instance == NULL || index > 1U)
+	{
+		return 0U;
+	}
+	remaining = hi2s3.hdmatx->Instance->NDTR;
+	if (index == 0U)
+	{
+		return (remaining <= half && remaining > guard) ? 1U : 0U;
+	}
+	return (remaining > half + guard && remaining <= 2U * half) ? 1U : 0U;
+}
+
+static int audio_card_fill(u8 index, const void *pkg_buff, int pkg_size, u8 running)
 {
 	uint8_t *dst;
 
@@ -517,11 +538,19 @@ int audio_card_write_to_buffer(uint8_t index, void *pkg_buff, int pkg_size)
 	}
 
 	dst = apif.wav_buffer + ((uint32_t)index * apif.WAV_PLAY_BUFF_SIZE);
+	if (running && !audio_card_can_refill(index))
+	{
+		return 1;
+	}
 	if ((hi2s3.Instance != NULL) &&
 	    ((hi2s3.Instance->I2SCFGR & SPI_I2SCFGR_I2SE) != 0U) &&
 	    (audio_card_dma_active_index() == index))
 	{
 		audio_card_stats.late_write_count++;
+		if (running)
+		{
+			return 1;
+		}
 	}
 	if (pkg_size < (int)apif.pkg_size)
 	{
@@ -561,6 +590,16 @@ int audio_card_write_to_buffer(uint8_t index, void *pkg_buff, int pkg_size)
 	}
 
 	return 0;
+}
+
+int audio_card_try_refill(u8 index, const u8 *pcm, int size)
+{
+	return audio_card_fill(index, pcm, size, 1U);
+}
+
+int audio_card_write_to_buffer(uint8_t index, void *pkg_buff, int pkg_size)
+{
+	return audio_card_fill(index, pkg_buff, pkg_size, 0U);
 }
 
 int audio_card_write_silence(uint8_t index)

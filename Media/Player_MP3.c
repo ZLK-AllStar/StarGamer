@@ -168,7 +168,17 @@ static int player_mp3_refill(Player_MP3_Context_t *mp3)
   free_size = PLAYER_MP3_INPUT_SIZE - retained;
   if(mp3->eof == 0U)
   {
-    if(f_read(mp3->file, mp3->input_buffer + retained, free_size, &bytes_read) != FR_OK)
+    u32 offset = (u32)f_tell(mp3->file);
+    u32 start = osKernelGetTickCount();
+    FRESULT result = f_read(mp3->file, mp3->input_buffer + retained, free_size, &bytes_read);
+    u32 elapsed = osKernelGetTickCount() - start;
+    s_player_mp3_stats.read_count++;
+    if(elapsed > s_player_mp3_stats.read_max_ticks)
+    {
+      s_player_mp3_stats.read_max_ticks = elapsed;
+      s_player_mp3_stats.read_max_offset = offset;
+    }
+    if(result != FR_OK)
     {
       return PLAYER_CODEC_ERROR;
     }
@@ -404,6 +414,8 @@ static int player_mp3_decode_next(Player_MP3_Context_t *mp3,
   int sync_offset;
   int decode_result;
   int refill_result;
+  u32 decode_start;
+  u32 decode_ticks;
   u32 attempts = 0U;
 
   *pcm_bytes = 0U;
@@ -448,11 +460,17 @@ static int player_mp3_decode_next(Player_MP3_Context_t *mp3,
     }
 
     read_ptr = (unsigned char *)candidate_ptr;
+    decode_start = osKernelGetTickCount();
     decode_result = MP3Decode(mp3->decoder,
                               &read_ptr,
                               &mp3->bytes_left,
                               (short *)mp3->pcm_buffer,
                               0);
+    decode_ticks = osKernelGetTickCount() - decode_start;
+    if(decode_ticks > s_player_mp3_stats.decode_max_ticks)
+    {
+      s_player_mp3_stats.decode_max_ticks = decode_ticks;
+    }
     pointer_consumed = (u32)(read_ptr - candidate_ptr);
     count_consumed = candidate_bytes - (u32)mp3->bytes_left;
     memset(&frame_info, 0, sizeof(frame_info));
